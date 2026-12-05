@@ -16,6 +16,7 @@ local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
+local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
 
 local HK = {
@@ -28,14 +29,12 @@ local S = {
     Names = true,
     Distance = true,
     Highlight = true,
-    MaxEspDistance = 3000,
 
     Aim = true,
     AimKey = Enum.UserInputType.MouseButton2,
     AimMode = "Hold",
     FOV = 160,
     Smoothness = 8,
-    MaxAimDistance = 2500,
     StickyTarget = true,
     ShowFovRing = true,
     Part = "Smart",
@@ -58,7 +57,13 @@ local menuOpen = true
 local held, toggled = false, false
 local lockedModel, lockedUntil = nil, 0
 
-local gui, statusLabel, fovRing, menuFrame
+local gui, statusLabel, fovRing, menuFrame, aimModeBtn
+
+local function mouseViewportPos()
+    local m = UIS:GetMouseLocation()
+    local inset = GuiService:GetGuiInset()
+    return Vector2.new(m.X, m.Y - inset.Y)
+end
 
 local function disconnectAll()
     for _, c in ipairs(connections) do
@@ -212,9 +217,8 @@ local function updateESP(model)
     local mine = myRoot()
     if not mine then return end
     local dist = (root.Position - mine.Position).Magnitude
-    local inRange = dist <= S.MaxEspDistance
-    d.hi.Enabled = inRange and S.Highlight
-    d.bb.Enabled = inRange and (S.Names or S.Distance)
+    d.hi.Enabled = S.Highlight
+    d.bb.Enabled = S.Names or S.Distance
     local c = colorFor(model)
     d.hi.FillColor, d.hi.OutlineColor = c, c
     d.label.TextColor3 = c
@@ -255,32 +259,27 @@ end)
 local function crosshairDistance(camera, part)
     local pos, onScreen = camera:WorldToViewportPoint(part.Position)
     if not onScreen or pos.Z <= 0 then return math.huge end
-    local mouse = UIS:GetMouseLocation()
-    return (Vector2.new(pos.X, pos.Y) - mouse).Magnitude
+    return (Vector2.new(pos.X, pos.Y) - mouseViewportPos()).Magnitude
 end
 
 local function bestTarget(camera)
     if S.StickyTarget and lockedModel and lockedModel.Parent then
         if valid(lockedModel) and os.clock() < lockedUntil then
             local part = targetPart(lockedModel, camera)
-            if part and crosshairDistance(camera, part) <= S.FOV * 1.35 then
+            if part and crosshairDistance(camera, part) <= S.FOV then
                 return lockedModel, part
             end
         end
         lockedModel = nil
     end
     local bestModel, bestPart, bestDist = nil, nil, S.FOV
-    local mine = myRoot()
     for _, model in ipairs(candidates()) do
         if valid(model) then
-            local _, root = parts(model)
-            if root and mine and (root.Position - mine.Position).Magnitude <= S.MaxAimDistance then
-                local part = targetPart(model, camera)
-                if part then
-                    local delta = crosshairDistance(camera, part)
-                    if delta < bestDist then
-                        bestModel, bestPart, bestDist = model, part, delta
-                    end
+            local part = targetPart(model, camera)
+            if part then
+                local delta = crosshairDistance(camera, part)
+                if delta <= S.FOV and delta < bestDist then
+                    bestModel, bestPart, bestDist = model, part, delta
                 end
             end
         end
@@ -299,8 +298,15 @@ end
 local function updateFovRing()
     if not fovRing then return end
     fovRing.Visible = S.ShowFovRing and S.Aim
+    local mp = mouseViewportPos()
     fovRing.Size = UDim2.fromOffset(S.FOV * 2, S.FOV * 2)
-    fovRing.Position = UDim2.new(0.5, -S.FOV, 0.5, -S.FOV)
+    fovRing.Position = UDim2.fromOffset(mp.X, mp.Y)
+end
+
+local function paintAimModeBtn()
+    if aimModeBtn then
+        aimModeBtn.Text = string.format("Aim mode: %s (click)", S.AimMode)
+    end
 end
 
 local function setMenuVisible(on)
@@ -469,10 +475,24 @@ local function buildUI()
     toggle("FOV ring", function() return S.ShowFovRing end, function(v) S.ShowFovRing = v end)
     toggle("Wallcheck", function() return S.Wallcheck end, function(v) S.Wallcheck = v end)
     toggle("Sticky target", function() return S.StickyTarget end, function(v) S.StickyTarget = v end)
-    action("Aim mode: " .. S.AimMode, function()
+    order += 1
+    aimModeBtn = make("TextButton", {
+        LayoutOrder = order,
+        Size = UDim2.new(1, 0, 0, 27),
+        BackgroundColor3 = Color3.fromRGB(53, 43, 67),
+        BorderSizePixel = 0,
+        Font = Enum.Font.Gotham,
+        TextSize = 11,
+        TextColor3 = Color3.new(1, 1, 1),
+    }, scroll)
+    make("UICorner", { CornerRadius = UDim.new(0, 5) }, aimModeBtn)
+    aimModeBtn.MouseButton1Click:Connect(function()
         S.AimMode = S.AimMode == "Hold" and "Toggle" or "Hold"
+        held, toggled = false, false
+        paintAimModeBtn()
         refreshStatus()
     end)
+    paintAimModeBtn()
     action("Target part: " .. S.Part, function()
         local modes = { "Smart", "Head", "HumanoidRootPart" }
         S.Part = modes[((table.find(modes, S.Part) or 1) % #modes) + 1]
@@ -540,7 +560,7 @@ local function tickAio()
             local alpha = math.clamp(1 / math.max(S.Smoothness, 1), 0.025, 1)
             camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position, part.Position), alpha)
         end
-    else
+    elseif S.AimMode == "Hold" then
         lockedModel = nil
     end
 end
@@ -561,6 +581,13 @@ _G.JailbreakAIO = { Unload = unload, Settings = S }
 
 buildUI()
 
+local function aimInputBlocked(input, processed)
+    if not matchesKey(input) or not S.Aim then return true end
+    if menuOpen and menuFrame and menuFrame.Visible then return true end
+    if processed and input.UserInputType == Enum.UserInputType.Keyboard then return true end
+    return false
+end
+
 connect(UIS.InputBegan, function(input, processed)
     if input.KeyCode == HK.Unload and not processed then
         unload()
@@ -570,14 +597,17 @@ connect(UIS.InputBegan, function(input, processed)
         setMenuVisible(not menuOpen)
         return
     end
-    if processed or not S.Aim then return end
-    if matchesKey(input) then
-        if S.AimMode == "Hold" then held = true else toggled = not toggled end
+    if aimInputBlocked(input, processed) then return end
+    if S.AimMode == "Hold" then
+        held = true
+    else
+        toggled = not toggled
     end
 end)
 
 connect(UIS.InputEnded, function(input)
-    if matchesKey(input) and S.AimMode == "Hold" then held = false end
+    if not matchesKey(input) or S.AimMode ~= "Hold" then return end
+    held = false
 end)
 
 RunService:BindToRenderStep("JailbreakAIO", Enum.RenderPriority.Last.Value + 2, tickAio)
