@@ -19,7 +19,7 @@ local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
 
 local HK = {
-    Menu = Enum.KeyCode.F6,
+    Menu = Enum.KeyCode.G,
     Unload = Enum.KeyCode.RightControl,
 }
 
@@ -55,7 +55,7 @@ local TEAM_COLORS = {
 local esp = {}
 local connections = {}
 local alive = true
-local menuOpen = false
+local menuOpen = true
 local held, toggled = false, false
 local lockedModel, lockedUntil = nil, 0
 local lastAimStatus = ""
