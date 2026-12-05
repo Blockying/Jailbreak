@@ -1,0 +1,590 @@
+--[[
+    JAILBREAK AIO — one script, paste once in your executor.
+    Players-only ESP + aim. Team filters for Police / Criminal / Prisoners.
+
+    Hotkeys:
+      RMB (default)     aim (hold/toggle in menu)
+      F6                show / hide menu
+      RightControl      unload completely
+]]
+
+if _G.JailbreakAIO then
+    pcall(function() _G.JailbreakAIO.Unload() end)
+end
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+local HK = {
+    Menu = Enum.KeyCode.F6,
+    Unload = Enum.KeyCode.RightControl,
+}
+
+local S = {
+    ESP = true,
+    Names = true,
+    Distance = true,
+    Highlight = true,
+    MaxEspDistance = 3000,
+
+    Aim = true,
+    AimKey = Enum.UserInputType.MouseButton2,
+    AimMode = "Hold",
+    FOV = 160,
+    Smoothness = 8,
+    MaxAimDistance = 2500,
+    StickyTarget = true,
+    ShowFovRing = true,
+    Part = "Smart",
+    Wallcheck = true,
+
+    Teams = { Police = true, Criminal = true, Prisoners = true },
+}
+
+local TEAM_COLORS = {
+    Police = Color3.fromRGB(70, 155, 255),
+    Criminal = Color3.fromRGB(255, 75, 75),
+    Prisoners = Color3.fromRGB(255, 175, 65),
+    Neutral = Color3.fromRGB(220, 220, 220),
+}
+
+local esp = {}
+local connections = {}
+local alive = true
+local menuOpen = true
+local held, toggled = false, false
+local lockedModel, lockedUntil = nil, 0
+
+local gui, statusLabel, fovRing, menuFrame
+
+local function disconnectAll()
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(connections)
+end
+
+local function connect(sig, fn)
+    local c = sig:Connect(fn)
+    connections[#connections + 1] = c
+    return c
+end
+
+local function guiParent()
+    if typeof(gethui) == "function" then
+        local ok, result = pcall(gethui)
+        if ok and result then return result end
+    end
+    local ok, result = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and result then return result end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function make(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+local function parts(model)
+    if not model or not model:IsA("Model") then return end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local root = model:FindFirstChild("HumanoidRootPart")
+    if not hum or hum.Health <= 0 or not root then return end
+    return hum, root
+end
+
+local function playerFor(model)
+    return Players:GetPlayerFromCharacter(model)
+end
+
+local function teamFor(model)
+    local p = playerFor(model)
+    if not p then return "Neutral" end
+    return p.Team and p.Team.Name or "Neutral"
+end
+
+local function colorFor(model)
+    return TEAM_COLORS[teamFor(model)] or TEAM_COLORS.Neutral
+end
+
+local function myRoot()
+    local ch = LocalPlayer.Character
+    return ch and ch:FindFirstChild("HumanoidRootPart")
+end
+
+local function valid(model)
+    if not model or model == LocalPlayer.Character then return false end
+    if not parts(model) then return false end
+    if not playerFor(model) then return false end
+    return S.Teams[teamFor(model)] == true
+end
+
+local function visible(model, part, camera)
+    if not S.Wallcheck then return true end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { LocalPlayer.Character, camera }
+    params.IgnoreWater = true
+    local origin = camera.CFrame.Position
+    local dir = part.Position - origin
+    if dir.Magnitude < 0.05 then return true end
+    local hit = Workspace:Raycast(origin, dir, params)
+    if not hit then return true end
+    return hit.Instance:IsDescendantOf(model)
+end
+
+local function targetPart(model, camera)
+    local head = model:FindFirstChild("Head")
+    local root = model:FindFirstChild("HumanoidRootPart")
+    local function pick(part)
+        return part and visible(model, part, camera) and part or nil
+    end
+    if S.Part == "Head" then return pick(head)
+    elseif S.Part == "HumanoidRootPart" then return pick(root) end
+    return pick(head) or pick(root)
+end
+
+local function candidates()
+    local out = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            out[#out + 1] = p.Character
+        end
+    end
+    return out
+end
+
+local function displayName(model)
+    local p = playerFor(model)
+    if p and p.DisplayName ~= "" then return p.DisplayName end
+    return model.Name
+end
+
+local function removeESP(model)
+    local d = esp[model]
+    if not d then return end
+    for _, obj in pairs(d) do pcall(function() obj:Destroy() end) end
+    esp[model] = nil
+end
+
+local function addESP(model)
+    if esp[model] then return end
+    local _, root = parts(model)
+    if not root then return end
+    local hi = make("Highlight", {
+        Name = "JBAIO_Highlight",
+        Adornee = model,
+        DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+        FillTransparency = 0.72,
+        OutlineTransparency = 0,
+    }, model)
+    local bb = make("BillboardGui", {
+        Name = "JBAIO_Label",
+        Adornee = root,
+        Size = UDim2.fromOffset(200, 36),
+        StudsOffset = Vector3.new(0, 3.2, 0),
+        AlwaysOnTop = true,
+    }, guiParent())
+    local label = make("TextLabel", {
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 13,
+        TextStrokeTransparency = 0.15,
+        RichText = true,
+    }, bb)
+    esp[model] = { hi = hi, bb = bb, label = label }
+end
+
+local function updateESP(model)
+    local d = esp[model]
+    if not d then return end
+    if not S.ESP or not valid(model) then removeESP(model); return end
+    local _, root = parts(model)
+    if not root then removeESP(model); return end
+    local mine = myRoot()
+    if not mine then return end
+    local dist = (root.Position - mine.Position).Magnitude
+    local inRange = dist <= S.MaxEspDistance
+    d.hi.Enabled = inRange and S.Highlight
+    d.bb.Enabled = inRange and (S.Names or S.Distance)
+    local c = colorFor(model)
+    d.hi.FillColor, d.hi.OutlineColor = c, c
+    d.label.TextColor3 = c
+    local text = S.Names and displayName(model) or ""
+    if S.Distance then
+        if text ~= "" then text ..= "  " end
+        text ..= string.format('<font color="#aaaaaa">[%.0f]</font>', dist)
+    end
+    d.label.Text = text
+end
+
+local function trackCharacter(model)
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum then
+        connect(hum.Died, function()
+            removeESP(model)
+            if lockedModel == model then lockedModel = nil end
+        end)
+    end
+    connect(model.AncestryChanged, function(_, parent)
+        if not parent then
+            removeESP(model)
+            if lockedModel == model then lockedModel = nil end
+        end
+    end)
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+    if p ~= LocalPlayer then
+        if p.Character then trackCharacter(p.Character) end
+        connect(p.CharacterAdded, trackCharacter)
+    end
+end
+connect(Players.PlayerAdded, function(p)
+    if p ~= LocalPlayer then connect(p.CharacterAdded, trackCharacter) end
+end)
+
+local function crosshairDistance(camera, part)
+    local pos, onScreen = camera:WorldToViewportPoint(part.Position)
+    if not onScreen or pos.Z <= 0 then return math.huge end
+    local mouse = UIS:GetMouseLocation()
+    return (Vector2.new(pos.X, pos.Y) - mouse).Magnitude
+end
+
+local function bestTarget(camera)
+    if S.StickyTarget and lockedModel and lockedModel.Parent then
+        if valid(lockedModel) and os.clock() < lockedUntil then
+            local part = targetPart(lockedModel, camera)
+            if part and crosshairDistance(camera, part) <= S.FOV * 1.35 then
+                return lockedModel, part
+            end
+        end
+        lockedModel = nil
+    end
+    local bestModel, bestPart, bestDist = nil, nil, S.FOV
+    local mine = myRoot()
+    for _, model in ipairs(candidates()) do
+        if valid(model) then
+            local _, root = parts(model)
+            if root and mine and (root.Position - mine.Position).Magnitude <= S.MaxAimDistance then
+                local part = targetPart(model, camera)
+                if part then
+                    local delta = crosshairDistance(camera, part)
+                    if delta < bestDist then
+                        bestModel, bestPart, bestDist = model, part, delta
+                    end
+                end
+            end
+        end
+    end
+    if S.StickyTarget and bestModel then
+        lockedModel = bestModel
+        lockedUntil = os.clock() + 0.85
+    end
+    return bestModel, bestPart
+end
+
+local function aimActive()
+    return S.Aim and ((S.AimMode == "Hold" and held) or (S.AimMode == "Toggle" and toggled))
+end
+
+local function updateFovRing()
+    if not fovRing then return end
+    fovRing.Visible = S.ShowFovRing and S.Aim
+    fovRing.Size = UDim2.fromOffset(S.FOV * 2, S.FOV * 2)
+    fovRing.Position = UDim2.new(0.5, -S.FOV, 0.5, -S.FOV)
+end
+
+local function setMenuVisible(on)
+    menuOpen = on
+    if menuFrame then menuFrame.Visible = on end
+end
+
+local function keyLabel()
+    if typeof(S.AimKey) == "EnumItem" then return S.AimKey.Name end
+    return "?"
+end
+
+local function refreshStatus()
+    if not statusLabel then return end
+    statusLabel.Text = string.format(
+        "Aim %s | %s | %s | FOV %d | F6 menu",
+        S.Aim and "ON" or "OFF", keyLabel(), S.AimMode, S.FOV
+    )
+end
+
+local function buildUI()
+    local parent = guiParent()
+    local old = parent:FindFirstChild("JailbreakAIO")
+    if old then old:Destroy() end
+
+    gui = make("ScreenGui", {
+        Name = "JailbreakAIO",
+        ResetOnSpawn = false,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, parent)
+
+    fovRing = make("Frame", {
+        Name = "AimFovRing",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BackgroundTransparency = 1,
+        Visible = false,
+    }, gui)
+    make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovRing)
+    make("UIStroke", {
+        Color = Color3.fromRGB(200, 140, 255),
+        Thickness = 1.5,
+        Transparency = 0.35,
+    }, fovRing)
+
+    menuFrame = make("Frame", {
+        Size = UDim2.fromOffset(290, 500),
+        Position = UDim2.new(0, 25, 0.26, 0),
+        BackgroundColor3 = Color3.fromRGB(27, 23, 36),
+        BorderSizePixel = 0,
+        Active = true,
+        ClipsDescendants = true,
+    }, gui)
+    make("UICorner", { CornerRadius = UDim.new(0, 9) }, menuFrame)
+    make("UIStroke", { Color = Color3.fromRGB(165, 90, 205) }, menuFrame)
+
+    local dragBar = make("TextButton", {
+        Size = UDim2.new(1, 0, 0, 36),
+        BackgroundTransparency = 1,
+        Text = "JAILBREAK AIO  ·  drag",
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        TextColor3 = Color3.fromRGB(245, 230, 255),
+    }, menuFrame)
+    local drag = { false, 0, 0 }
+    dragBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            drag = { true, input.Position.X - menuFrame.Position.X.Offset, input.Position.Y - menuFrame.Position.Y.Offset }
+        end
+    end)
+    dragBar.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then drag[1] = false end
+    end)
+    connect(UIS.InputChanged, function(input)
+        if drag[1] and input.UserInputType == Enum.UserInputType.MouseMovement then
+            menuFrame.Position = UDim2.new(0, input.Position.X - drag[2], 0, input.Position.Y - drag[3])
+        end
+    end)
+
+    statusLabel = make("TextLabel", {
+        Size = UDim2.new(1, -20, 0, 28),
+        Position = UDim2.fromOffset(10, 38),
+        BackgroundTransparency = 1,
+        TextColor3 = Color3.fromRGB(185, 165, 205),
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, menuFrame)
+
+    local scroll = make("ScrollingFrame", {
+        Position = UDim2.fromOffset(10, 70),
+        Size = UDim2.new(1, -20, 1, -78),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 4,
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        CanvasSize = UDim2.fromOffset(0, 0),
+    }, menuFrame)
+    make("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, scroll)
+
+    local order = 0
+    local function section(title)
+        order += 1
+        make("TextLabel", {
+            LayoutOrder = order,
+            Size = UDim2.new(1, 0, 0, 20),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamBold,
+            TextSize = 11,
+            TextColor3 = Color3.fromRGB(165, 120, 200),
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Text = title,
+        }, scroll)
+    end
+
+    local function toggle(label, get, set)
+        order += 1
+        local b = make("TextButton", {
+            LayoutOrder = order,
+            Size = UDim2.new(1, 0, 0, 27),
+            BackgroundColor3 = Color3.fromRGB(53, 43, 67),
+            BorderSizePixel = 0,
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            TextColor3 = Color3.new(1, 1, 1),
+        }, scroll)
+        make("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+        local function paint()
+            local on = get()
+            b.Text = string.format("%s: %s", label, on and "ON" or "OFF")
+            b.BackgroundColor3 = on and Color3.fromRGB(62, 48, 82) or Color3.fromRGB(45, 38, 56)
+        end
+        b.MouseButton1Click:Connect(function()
+            set(not get())
+            paint()
+            refreshStatus()
+            updateFovRing()
+        end)
+        paint()
+    end
+
+    local function action(label, fn)
+        order += 1
+        local b = make("TextButton", {
+            LayoutOrder = order,
+            Size = UDim2.new(1, 0, 0, 27),
+            BackgroundColor3 = Color3.fromRGB(53, 43, 67),
+            BorderSizePixel = 0,
+            Text = label,
+            TextColor3 = Color3.new(1, 1, 1),
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+        }, scroll)
+        make("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+        b.MouseButton1Click:Connect(fn)
+    end
+
+    section("ESP")
+    toggle("ESP", function() return S.ESP end, function(v) S.ESP = v end)
+    toggle("Names", function() return S.Names end, function(v) S.Names = v end)
+    toggle("Distance", function() return S.Distance end, function(v) S.Distance = v end)
+    toggle("Highlights", function() return S.Highlight end, function(v) S.Highlight = v end)
+
+    section("Aim")
+    toggle("Aim assist", function() return S.Aim end, function(v) S.Aim = v end)
+    toggle("FOV ring", function() return S.ShowFovRing end, function(v) S.ShowFovRing = v end)
+    toggle("Wallcheck", function() return S.Wallcheck end, function(v) S.Wallcheck = v end)
+    toggle("Sticky target", function() return S.StickyTarget end, function(v) S.StickyTarget = v end)
+    action("Aim mode: " .. S.AimMode, function()
+        S.AimMode = S.AimMode == "Hold" and "Toggle" or "Hold"
+        refreshStatus()
+    end)
+    action("Target part: " .. S.Part, function()
+        local modes = { "Smart", "Head", "HumanoidRootPart" }
+        S.Part = modes[((table.find(modes, S.Part) or 1) % #modes) + 1]
+    end)
+    action("Set aim key", function()
+        statusLabel.Text = "Press key or mouse button..."
+        local c = UIS.InputBegan:Connect(function(input, processed)
+            if processed then return end
+            local t = input.UserInputType
+            if t == Enum.UserInputType.Keyboard then
+                S.AimKey = input.KeyCode
+            elseif t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.MouseButton3 then
+                S.AimKey = t
+            else return end
+            c:Disconnect()
+            refreshStatus()
+        end)
+    end)
+    action("FOV −10", function() S.FOV = math.max(20, S.FOV - 10); refreshStatus(); updateFovRing() end)
+    action("FOV +10", function() S.FOV = math.min(600, S.FOV + 10); refreshStatus(); updateFovRing() end)
+    action("Smooth −1", function() S.Smoothness = math.max(1, S.Smoothness - 1); refreshStatus() end)
+    action("Smooth +1", function() S.Smoothness = math.min(30, S.Smoothness + 1); refreshStatus() end)
+
+    section("Teams")
+    for _, team in ipairs({ "Police", "Criminal", "Prisoners" }) do
+        toggle(team, function() return S.Teams[team] end, function(v) S.Teams[team] = v end)
+    end
+
+    section("Control")
+    action("Unload script", function() alive = false end)
+
+    refreshStatus()
+    updateFovRing()
+    setMenuVisible(true)
+end
+
+local function matchesKey(input)
+    if typeof(S.AimKey) ~= "EnumItem" then return false end
+    if S.AimKey.EnumType == Enum.KeyCode then return input.KeyCode == S.AimKey end
+    return input.UserInputType == S.AimKey
+end
+
+local function tickAio()
+    if not alive then return end
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+
+    updateFovRing()
+
+    local models, seen = candidates(), {}
+    for _, model in ipairs(models) do
+        seen[model] = true
+        if S.ESP and valid(model) then
+            if not esp[model] then addESP(model) end
+            updateESP(model)
+        elseif esp[model] then removeESP(model) end
+    end
+    for model in pairs(esp) do
+        if not seen[model] or not model.Parent then removeESP(model) end
+    end
+
+    if aimActive() then
+        local _, part = bestTarget(camera)
+        if part then
+            local alpha = math.clamp(1 / math.max(S.Smoothness, 1), 0.025, 1)
+            camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position, part.Position), alpha)
+        end
+    else
+        lockedModel = nil
+    end
+end
+
+local unloading = false
+local function unload()
+    if unloading then return end
+    unloading = true
+    alive = false
+    pcall(function() RunService:UnbindFromRenderStep("JailbreakAIO") end)
+    disconnectAll()
+    for model in pairs(esp) do removeESP(model) end
+    if gui then gui:Destroy() end
+    _G.JailbreakAIO = nil
+end
+
+_G.JailbreakAIO = { Unload = unload, Settings = S }
+
+buildUI()
+
+connect(UIS.InputBegan, function(input, processed)
+    if input.KeyCode == HK.Unload and not processed then
+        unload()
+        return
+    end
+    if input.KeyCode == HK.Menu and not processed then
+        setMenuVisible(not menuOpen)
+        return
+    end
+    if processed or not S.Aim then return end
+    if matchesKey(input) then
+        if S.AimMode == "Hold" then held = true else toggled = not toggled end
+    end
+end)
+
+connect(UIS.InputEnded, function(input)
+    if matchesKey(input) and S.AimMode == "Hold" then held = false end
+end)
+
+RunService:BindToRenderStep("JailbreakAIO", Enum.RenderPriority.Last.Value + 2, tickAio)
+
+task.spawn(function()
+    while alive do task.wait(0.2) end
+    unload()
+end)
+
+print("Jailbreak AIO loaded — ESP + aim. F6 menu | RightControl unload.")
