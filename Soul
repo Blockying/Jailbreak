@@ -19,7 +19,7 @@ local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
 
 local HK = {
-    Menu = Enum.KeyCode.G,
+    Menu = Enum.KeyCode.B,
     Unload = Enum.KeyCode.RightControl,
 }
 
