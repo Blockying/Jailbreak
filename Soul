@@ -1,11 +1,10 @@
 --[[
     JAILBREAK AIO — one script, paste once in your executor.
-    Players-only ESP + aim. Team filters for Police / Criminal / Prisoners.
+    Players-only ESP + aim. Team filters for Police / Criminal / Prisoner.
 
     Hotkeys:
-      RMB (default)     aim (hold/toggle in menu)
-      F6                show / hide menu
-      RightControl      unload completely
+      Hold RMB — Jailbreak-style aim (camera lerp to head, cursor FOV)
+      F6         menu   |   RightControl   unload
 ]]
 
 if _G.JailbreakAIO then
@@ -32,37 +31,55 @@ local S = {
 
     Aim = true,
     AimKey = Enum.UserInputType.MouseButton2,
+    JailbreakAim = true,
+    WeaponBodySync = true,
+    BulletLead = true,
     AimMode = "Hold",
-    FOV = 160,
-    Smoothness = 8,
+    FOV = 130,
+    Smoothness = 4,
     StickyTarget = true,
     ShowFovRing = true,
     Part = "Smart",
-    Wallcheck = true,
+    Wallcheck = false,
+    TargetAll = false,
 
-    Teams = { Police = true, Criminal = true, Prisoners = true },
+    Teams = { Police = true, Criminal = true, Prisoner = true },
 }
 
 local TEAM_COLORS = {
     Police = Color3.fromRGB(70, 155, 255),
     Criminal = Color3.fromRGB(255, 75, 75),
-    Prisoners = Color3.fromRGB(255, 175, 65),
-    Neutral = Color3.fromRGB(220, 220, 220),
+    Prisoner = Color3.fromRGB(255, 175, 65),
 }
 
 local esp = {}
 local connections = {}
 local alive = true
-local menuOpen = true
+local menuOpen = false
 local held, toggled = false, false
 local lockedModel, lockedUntil = nil, 0
+local lastAimStatus = ""
+local GUI_VERSION = "v15"
 
-local gui, statusLabel, fovRing, menuFrame, aimModeBtn
+local TEAM_ALIASES = {
+    Criminals = "Criminal",
+    Inmate = "Prisoner",
+    Inmates = "Prisoner",
+    Prisoners = "Prisoner",
+}
+local gui, statusLabel, fovRing, menuFrame, btnAimHold, btnAimToggle, btnAimKey
+local capturingAimKey = false
 
+-- Viewport coords (matches WorldToViewportPoint) — FOV is always around the mouse
 local function mouseViewportPos()
     local m = UIS:GetMouseLocation()
     local inset = GuiService:GetGuiInset()
-    return Vector2.new(m.X, m.Y - inset.Y)
+    return Vector2.new(m.X - inset.X, m.Y - inset.Y)
+end
+
+local function mouseScreenPos()
+    local m = UIS:GetMouseLocation()
+    return Vector2.new(m.X, m.Y)
 end
 
 local function disconnectAll()
@@ -109,14 +126,20 @@ local function playerFor(model)
     return Players:GetPlayerFromCharacter(model)
 end
 
+local function normalizedTeamName(p)
+    if not p or not p.Team then return "Unknown" end
+    local name = p.Team.Name
+    return TEAM_ALIASES[name] or name
+end
+
 local function teamFor(model)
     local p = playerFor(model)
-    if not p then return "Neutral" end
-    return p.Team and p.Team.Name or "Neutral"
+    if not p then return "Unknown" end
+    return normalizedTeamName(p)
 end
 
 local function colorFor(model)
-    return TEAM_COLORS[teamFor(model)] or TEAM_COLORS.Neutral
+    return TEAM_COLORS[teamFor(model)] or Color3.fromRGB(200, 200, 200)
 end
 
 local function myRoot()
@@ -124,18 +147,39 @@ local function myRoot()
     return ch and ch:FindFirstChild("HumanoidRootPart")
 end
 
-local function valid(model)
+local function teamAllowed(player)
+    if not player or player == LocalPlayer then return false end
+    local myTeam = LocalPlayer.Team
+    local theirTeam = player.Team
+    if myTeam and theirTeam and myTeam == theirTeam then return false end
+    local name = normalizedTeamName(player)
+    return S.Teams[name] == true
+end
+
+local function alivePlayerModel(model)
     if not model or model == LocalPlayer.Character then return false end
     if not parts(model) then return false end
-    if not playerFor(model) then return false end
-    return S.Teams[teamFor(model)] == true
+    return playerFor(model) ~= nil
+end
+
+local function espTarget(model)
+    if not alivePlayerModel(model) then return false end
+    return teamAllowed(playerFor(model))
+end
+
+local function aimTarget(model)
+    if not alivePlayerModel(model) then return false end
+    if S.TargetAll then return true end
+    return teamAllowed(playerFor(model))
 end
 
 local function visible(model, part, camera)
     if not S.Wallcheck then return true end
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = { LocalPlayer.Character, camera }
+    local ignore = { LocalPlayer.Character }
+    if camera then ignore[#ignore + 1] = camera end
+    params.FilterDescendantsInstances = ignore
     params.IgnoreWater = true
     local origin = camera.CFrame.Position
     local dir = part.Position - origin
@@ -148,12 +192,13 @@ end
 local function targetPart(model, camera)
     local head = model:FindFirstChild("Head")
     local root = model:FindFirstChild("HumanoidRootPart")
+    local upper = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
     local function pick(part)
         return part and visible(model, part, camera) and part or nil
     end
     if S.Part == "Head" then return pick(head)
     elseif S.Part == "HumanoidRootPart" then return pick(root) end
-    return pick(head) or pick(root)
+    return pick(head) or pick(upper) or pick(root)
 end
 
 local function candidates()
@@ -211,7 +256,7 @@ end
 local function updateESP(model)
     local d = esp[model]
     if not d then return end
-    if not S.ESP or not valid(model) then removeESP(model); return end
+    if not S.ESP or not espTarget(model) then removeESP(model); return end
     local _, root = parts(model)
     if not root then removeESP(model); return end
     local mine = myRoot()
@@ -264,7 +309,7 @@ end
 
 local function bestTarget(camera)
     if S.StickyTarget and lockedModel and lockedModel.Parent then
-        if valid(lockedModel) and os.clock() < lockedUntil then
+        if aimTarget(lockedModel) and os.clock() < lockedUntil then
             local part = targetPart(lockedModel, camera)
             if part and crosshairDistance(camera, part) <= S.FOV then
                 return lockedModel, part
@@ -272,13 +317,14 @@ local function bestTarget(camera)
         end
         lockedModel = nil
     end
-    local bestModel, bestPart, bestDist = nil, nil, S.FOV
+    local bestModel, bestPart, bestDist = nil, nil, math.huge
+    local fovR = math.max(S.FOV, 1)
     for _, model in ipairs(candidates()) do
-        if valid(model) then
+        if aimTarget(model) then
             local part = targetPart(model, camera)
             if part then
                 local delta = crosshairDistance(camera, part)
-                if delta <= S.FOV and delta < bestDist then
+                if delta <= fovR and delta < bestDist then
                     bestModel, bestPart, bestDist = model, part, delta
                 end
             end
@@ -291,22 +337,177 @@ local function bestTarget(camera)
     return bestModel, bestPart
 end
 
+local function keyLabel()
+    if typeof(S.AimKey) ~= "EnumItem" then return "?" end
+    if S.AimKey == Enum.UserInputType.MouseButton1 then return "LMB" end
+    if S.AimKey == Enum.UserInputType.MouseButton2 then return "RMB" end
+    if S.AimKey == Enum.UserInputType.MouseButton3 then return "MMB" end
+    if S.AimKey.EnumType == Enum.KeyCode then return S.AimKey.Name end
+    return S.AimKey.Name
+end
+
+local function aimKeyDown()
+    if typeof(S.AimKey) ~= "EnumItem" then return false end
+    if S.AimKey.EnumType == Enum.KeyCode then
+        return UIS:IsKeyDown(S.AimKey)
+    end
+    return UIS:IsMouseButtonPressed(S.AimKey)
+end
+
+local function assignAimKey(input)
+    local t = input.UserInputType
+    if t == Enum.UserInputType.Keyboard then
+        if input.KeyCode == Enum.KeyCode.Unknown then return false end
+        S.AimKey = input.KeyCode
+        return true
+    end
+    if t == Enum.UserInputType.MouseButton1
+        or t == Enum.UserInputType.MouseButton2
+        or t == Enum.UserInputType.MouseButton3 then
+        S.AimKey = t
+        return true
+    end
+    return false
+end
+
+local function paintAimKeyBtn()
+    if btnAimKey then
+        btnAimKey.Text = capturingAimKey and "Press key… (Esc cancel)" or ("Aim key: " .. keyLabel())
+    end
+end
+
 local function aimActive()
-    return S.Aim and ((S.AimMode == "Hold" and held) or (S.AimMode == "Toggle" and toggled))
+    if not S.Aim then return false end
+    if S.AimMode == "Toggle" then return toggled end
+    return aimKeyDown()
+end
+
+local function mouseMoveRel(dx, dy)
+    local fns = {}
+    local names = { "mousemoverrel", "mousemoverel", "MouseMoveRel", "movemouse", "MoveMouse" }
+    for _, name in ipairs(names) do
+        local fn = rawget(_G, name)
+        if type(fn) == "function" then fns[#fns + 1] = fn end
+    end
+    local okEnv, env = pcall(function()
+        return getgenv and getgenv() or getrenv and getrenv()
+    end)
+    if okEnv and type(env) == "table" then
+        for _, name in ipairs(names) do
+            if type(env[name]) == "function" then fns[#fns + 1] = env[name] end
+        end
+    end
+    if syn then
+        if type(syn.mousemoverel) == "function" then fns[#fns + 1] = syn.mousemoverel end
+        if type(syn.mousemoverrel) == "function" then fns[#fns + 1] = syn.mousemoverrel end
+    end
+    for _, fn in ipairs(fns) do
+        if pcall(fn, dx, dy) then return true end
+    end
+    return false
+end
+
+local function smoothAlpha()
+    local step = math.max(S.Smoothness, 1)
+    return math.clamp(1 / step, 0.12, 0.65)
+end
+
+local function aimWorldPosition(part)
+    if not part then return nil end
+    local pos = part.Position
+    if not S.BulletLead then return pos end
+    local model = part.Parent
+    local root = model and model:FindFirstChild("HumanoidRootPart")
+    if not root then return pos end
+    local vel = root.AssemblyLinearVelocity
+    if vel.Magnitude > 0.5 then
+        pos = pos + vel * 0.12
+    end
+    return pos
+end
+
+local function jbSyncBody(camera)
+    if not S.WeaponBodySync or not camera then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp then return end
+    if aimActive() then
+        hum.AutoRotate = false
+        local _, y = camera.CFrame.Rotation:ToEulerAnglesYXZ()
+        hrp.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(0, y, 0)
+    else
+        hum.AutoRotate = true
+    end
+end
+
+local function aimViaJbCamera(camera, part)
+    if not camera or not part then return false end
+    local world = aimWorldPosition(part)
+    if not world then return false end
+    local goal = CFrame.new(camera.CFrame.Position, world)
+    camera.CFrame = camera.CFrame:Lerp(goal, smoothAlpha())
+    jbSyncBody(camera)
+    return true
+end
+
+local function aimViaMouse(part, camera)
+    local pos, onScreen = camera:WorldToViewportPoint(part.Position)
+    if not onScreen or pos.Z <= 0 then return false end
+    local mp = mouseViewportPos()
+    local dx, dy = pos.X - mp.X, pos.Y - mp.Y
+    if math.abs(dx) < 0.35 and math.abs(dy) < 0.35 then return true end
+    local step = math.max(S.Smoothness, 1)
+    return mouseMoveRel(dx / step, dy / step)
+end
+
+local function applyAim(camera, part)
+    if not camera or not part then return false end
+    local fovR = math.max(S.FOV, 1)
+    if crosshairDistance(camera, part) > fovR then return false end
+
+    if S.JailbreakAim then
+        aimViaJbCamera(camera, part)
+        return true
+    end
+
+    local passes = math.clamp(math.floor(math.max(S.Smoothness, 1)), 1, 8)
+    for _ = 1, passes do
+        if aimViaMouse(part, camera) then return true end
+    end
+    return aimViaJbCamera(camera, part)
 end
 
 local function updateFovRing()
     if not fovRing then return end
     fovRing.Visible = S.ShowFovRing and S.Aim
-    local mp = mouseViewportPos()
+    local mp = mouseScreenPos()
     fovRing.Size = UDim2.fromOffset(S.FOV * 2, S.FOV * 2)
     fovRing.Position = UDim2.fromOffset(mp.X, mp.Y)
 end
 
-local function paintAimModeBtn()
-    if aimModeBtn then
-        aimModeBtn.Text = string.format("Aim mode: %s (click)", S.AimMode)
+local AIM_BTN_ON = Color3.fromRGB(72, 52, 98)
+local AIM_BTN_OFF = Color3.fromRGB(45, 38, 56)
+
+local function paintAimModeButtons()
+    local hold = S.AimMode == "Hold"
+    if btnAimHold then
+        btnAimHold.BackgroundColor3 = hold and AIM_BTN_ON or AIM_BTN_OFF
+        btnAimHold.Text = hold and "Hold [active]" or "Hold"
     end
+    if btnAimToggle then
+        btnAimToggle.BackgroundColor3 = hold and AIM_BTN_OFF or AIM_BTN_ON
+        btnAimToggle.Text = hold and "Toggle" or "Toggle [active]"
+    end
+end
+
+local function setAimMode(mode)
+    if mode ~= "Hold" and mode ~= "Toggle" then return end
+    S.AimMode = mode
+    held, toggled = false, false
+    paintAimModeButtons()
+    refreshStatus()
 end
 
 local function setMenuVisible(on)
@@ -314,16 +515,12 @@ local function setMenuVisible(on)
     if menuFrame then menuFrame.Visible = on end
 end
 
-local function keyLabel()
-    if typeof(S.AimKey) == "EnumItem" then return S.AimKey.Name end
-    return "?"
-end
-
 local function refreshStatus()
     if not statusLabel then return end
+    local extra = lastAimStatus ~= "" and (" | " .. lastAimStatus) or ""
     statusLabel.Text = string.format(
-        "Aim %s | %s | %s | FOV %d | F6 menu",
-        S.Aim and "ON" or "OFF", keyLabel(), S.AimMode, S.FOV
+        "Aim %s | %s %s | FOV %d%s | F6 menu",
+        S.Aim and "ON" or "OFF", keyLabel(), S.AimMode, S.FOV, extra
     )
 end
 
@@ -335,6 +532,8 @@ local function buildUI()
     gui = make("ScreenGui", {
         Name = "JailbreakAIO",
         ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        DisplayOrder = 100,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
     }, parent)
 
@@ -343,6 +542,7 @@ local function buildUI()
         AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundTransparency = 1,
         Visible = false,
+        ZIndex = 50,
     }, gui)
     make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovRing)
     make("UIStroke", {
@@ -365,7 +565,7 @@ local function buildUI()
     local dragBar = make("TextButton", {
         Size = UDim2.new(1, 0, 0, 36),
         BackgroundTransparency = 1,
-        Text = "JAILBREAK AIO  ·  drag",
+        Text = "JAILBREAK AIO " .. GUI_VERSION .. "  ·  drag",
         Font = Enum.Font.GothamBold,
         TextSize = 13,
         TextColor3 = Color3.fromRGB(245, 230, 255),
@@ -472,11 +672,53 @@ local function buildUI()
 
     section("Aim")
     toggle("Aim assist", function() return S.Aim end, function(v) S.Aim = v end)
+    toggle("Jailbreak aim (camera lerp)", function() return S.JailbreakAim end, function(v) S.JailbreakAim = v end)
+    toggle("Weapon body sync", function() return S.WeaponBodySync end, function(v) S.WeaponBodySync = v end)
+    toggle("Bullet lead", function() return S.BulletLead end, function(v) S.BulletLead = v end)
     toggle("FOV ring", function() return S.ShowFovRing end, function(v) S.ShowFovRing = v end)
     toggle("Wallcheck", function() return S.Wallcheck end, function(v) S.Wallcheck = v end)
     toggle("Sticky target", function() return S.StickyTarget end, function(v) S.StickyTarget = v end)
+    toggle("Aim: ignore team filters", function() return S.TargetAll end, function(v) S.TargetAll = v end)
+
     order += 1
-    aimModeBtn = make("TextButton", {
+    local aimRow = make("Frame", {
+        LayoutOrder = order,
+        Size = UDim2.new(1, 0, 0, 27),
+        BackgroundTransparency = 1,
+    }, scroll)
+    make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal,
+        Padding = UDim.new(0, 6),
+        HorizontalAlignment = Enum.HorizontalAlignment.Center,
+    }, aimRow)
+
+    local function aimModeButton(label, parentRow)
+        local b = make("TextButton", {
+            Size = UDim2.new(0.5, -4, 1, 0),
+            BackgroundColor3 = AIM_BTN_OFF,
+            BorderSizePixel = 0,
+            Text = label,
+            Font = Enum.Font.GothamSemibold,
+            TextSize = 11,
+            TextColor3 = Color3.new(1, 1, 1),
+            AutoButtonColor = true,
+            Active = true,
+        }, parentRow)
+        make("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+        return b
+    end
+
+    btnAimHold = aimModeButton("Hold", aimRow)
+    btnAimToggle = aimModeButton("Toggle", aimRow)
+    btnAimHold.Activated:Connect(function() setAimMode("Hold") end)
+    btnAimToggle.Activated:Connect(function() setAimMode("Toggle") end)
+    paintAimModeButtons()
+    action("Target part: " .. S.Part, function()
+        local modes = { "Smart", "Head", "HumanoidRootPart" }
+        S.Part = modes[((table.find(modes, S.Part) or 1) % #modes) + 1]
+    end)
+    order += 1
+    btnAimKey = make("TextButton", {
         LayoutOrder = order,
         Size = UDim2.new(1, 0, 0, 27),
         BackgroundColor3 = Color3.fromRGB(53, 43, 67),
@@ -484,41 +726,29 @@ local function buildUI()
         Font = Enum.Font.Gotham,
         TextSize = 11,
         TextColor3 = Color3.new(1, 1, 1),
+        AutoButtonColor = true,
+        Active = true,
     }, scroll)
-    make("UICorner", { CornerRadius = UDim.new(0, 5) }, aimModeBtn)
-    aimModeBtn.MouseButton1Click:Connect(function()
-        S.AimMode = S.AimMode == "Hold" and "Toggle" or "Hold"
-        held, toggled = false, false
-        paintAimModeBtn()
-        refreshStatus()
+    make("UICorner", { CornerRadius = UDim.new(0, 5) }, btnAimKey)
+    btnAimKey.Activated:Connect(function()
+        capturingAimKey = true
+        paintAimKeyBtn()
+        statusLabel.Text = "Press any key or mouse button…"
     end)
-    paintAimModeBtn()
-    action("Target part: " .. S.Part, function()
-        local modes = { "Smart", "Head", "HumanoidRootPart" }
-        S.Part = modes[((table.find(modes, S.Part) or 1) % #modes) + 1]
-    end)
-    action("Set aim key", function()
-        statusLabel.Text = "Press key or mouse button..."
-        local c = UIS.InputBegan:Connect(function(input, processed)
-            if processed then return end
-            local t = input.UserInputType
-            if t == Enum.UserInputType.Keyboard then
-                S.AimKey = input.KeyCode
-            elseif t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.MouseButton3 then
-                S.AimKey = t
-            else return end
-            c:Disconnect()
-            refreshStatus()
-        end)
-    end)
+    paintAimKeyBtn()
     action("FOV −10", function() S.FOV = math.max(20, S.FOV - 10); refreshStatus(); updateFovRing() end)
     action("FOV +10", function() S.FOV = math.min(600, S.FOV + 10); refreshStatus(); updateFovRing() end)
     action("Smooth −1", function() S.Smoothness = math.max(1, S.Smoothness - 1); refreshStatus() end)
     action("Smooth +1", function() S.Smoothness = math.min(30, S.Smoothness + 1); refreshStatus() end)
 
     section("Teams")
-    for _, team in ipairs({ "Police", "Criminal", "Prisoners" }) do
-        toggle(team, function() return S.Teams[team] end, function(v) S.Teams[team] = v end)
+    for _, team in ipairs({ "Police", "Criminal", "Prisoner" }) do
+        toggle(team, function() return S.Teams[team] end, function(v)
+            S.Teams[team] = v
+            for model in pairs(esp) do
+                if not espTarget(model) then removeESP(model) end
+            end
+        end)
     end
 
     section("Control")
@@ -526,7 +756,7 @@ local function buildUI()
 
     refreshStatus()
     updateFovRing()
-    setMenuVisible(true)
+    setMenuVisible(false)
 end
 
 local function matchesKey(input)
@@ -535,17 +765,15 @@ local function matchesKey(input)
     return input.UserInputType == S.AimKey
 end
 
-local function tickAio()
+local function tickEsp()
     if not alive then return end
     local camera = Workspace.CurrentCamera
     if not camera then return end
-
     updateFovRing()
-
     local models, seen = candidates(), {}
     for _, model in ipairs(models) do
         seen[model] = true
-        if S.ESP and valid(model) then
+        if S.ESP and espTarget(model) then
             if not esp[model] then addESP(model) end
             updateESP(model)
         elseif esp[model] then removeESP(model) end
@@ -553,16 +781,33 @@ local function tickAio()
     for model in pairs(esp) do
         if not seen[model] or not model.Parent then removeESP(model) end
     end
+end
 
+local function tickAim()
+    if not alive then return end
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
     if aimActive() then
         local _, part = bestTarget(camera)
-        if part then
-            local alpha = math.clamp(1 / math.max(S.Smoothness, 1), 0.025, 1)
-            camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position, part.Position), alpha)
+        local locked = part and applyAim(camera, part)
+        if locked then
+            lastAimStatus = "LOCK"
+        else
+            lastAimStatus = "no target (FOV/team)"
         end
-    elseif S.AimMode == "Hold" then
-        lockedModel = nil
+    else
+        if S.AimMode == "Hold" then lockedModel = nil end
+        lastAimStatus = ""
+        jbSyncBody(camera)
     end
+end
+
+local function tickAimLate()
+    if not alive or not aimActive() then return end
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+    local _, part = bestTarget(camera)
+    if part then applyAim(camera, part) end
 end
 
 local unloading = false
@@ -570,8 +815,16 @@ local function unload()
     if unloading then return end
     unloading = true
     alive = false
-    pcall(function() RunService:UnbindFromRenderStep("JailbreakAIO") end)
+    pcall(function()
+        RunService:UnbindFromRenderStep("JailbreakAIO")
+        RunService:UnbindFromRenderStep("JailbreakAIO_Aim")
+        RunService:UnbindFromRenderStep("JailbreakAIO_AimLate")
+    end)
     disconnectAll()
+    pcall(function()
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then hum.AutoRotate = true end
+    end)
     for model in pairs(esp) do removeESP(model) end
     if gui then gui:Destroy() end
     _G.JailbreakAIO = nil
@@ -581,14 +834,25 @@ _G.JailbreakAIO = { Unload = unload, Settings = S }
 
 buildUI()
 
-local function aimInputBlocked(input, processed)
-    if not matchesKey(input) or not S.Aim then return true end
-    if menuOpen and menuFrame and menuFrame.Visible then return true end
-    if processed and input.UserInputType == Enum.UserInputType.Keyboard then return true end
-    return false
-end
-
 connect(UIS.InputBegan, function(input, processed)
+    if capturingAimKey then
+        if input.KeyCode == Enum.KeyCode.Escape then
+            capturingAimKey = false
+            paintAimKeyBtn()
+            refreshStatus()
+            return
+        end
+        local blockKb = processed and input.UserInputType == Enum.UserInputType.Keyboard
+        if not blockKb and assignAimKey(input) then
+            capturingAimKey = false
+            held, toggled = false, false
+            paintAimKeyBtn()
+            refreshStatus()
+            if statusLabel then statusLabel.Text = "Aim key set: " .. keyLabel() end
+        end
+        return
+    end
+
     if input.KeyCode == HK.Unload and not processed then
         unload()
         return
@@ -597,24 +861,28 @@ connect(UIS.InputBegan, function(input, processed)
         setMenuVisible(not menuOpen)
         return
     end
-    if aimInputBlocked(input, processed) then return end
-    if S.AimMode == "Hold" then
-        held = true
-    else
-        toggled = not toggled
+
+    if S.AimMode ~= "Toggle" or not S.Aim then return end
+    if menuOpen and menuFrame and menuFrame.Visible then return end
+    if not matchesKey(input) then return end
+    if processed and input.UserInputType == Enum.UserInputType.Keyboard then return end
+    toggled = not toggled
+end)
+
+RunService:BindToRenderStep("JailbreakAIO", Enum.RenderPriority.Last.Value + 2, tickEsp)
+RunService:BindToRenderStep("JailbreakAIO_Aim", Enum.RenderPriority.Camera.Value + 1, tickAim)
+RunService:BindToRenderStep("JailbreakAIO_AimLate", Enum.RenderPriority.Last.Value + 3, tickAimLate)
+
+task.spawn(function()
+    while alive do
+        if aimActive() then refreshStatus() end
+        task.wait(0.12)
     end
 end)
-
-connect(UIS.InputEnded, function(input)
-    if not matchesKey(input) or S.AimMode ~= "Hold" then return end
-    held = false
-end)
-
-RunService:BindToRenderStep("JailbreakAIO", Enum.RenderPriority.Last.Value + 2, tickAio)
 
 task.spawn(function()
     while alive do task.wait(0.2) end
     unload()
 end)
 
-print("Jailbreak AIO loaded — ESP + aim. F6 menu | RightControl unload.")
+print("Jailbreak AIO " .. GUI_VERSION .. " — HOLD RMB, cursor FOV, JB camera aim. Turn on Weapon Camera Lock (V) in-game.")
